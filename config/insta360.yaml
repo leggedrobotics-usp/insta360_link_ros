@@ -1,0 +1,83 @@
+# Insta360 Link (USB 2e1a:4c01) configuration.
+# Array values must keep their decimal points: the nodes declare them as double arrays.
+
+# Stream (gscam). launch/stream.launch.py reads this section, builds gscam_config and
+# camera_info_url from device/resolution/framerate, and passes the gscam keys through.
+/insta360/insta360_camera:
+  ros__parameters:
+    device: /dev/v4l/by-id/usb-Insta360_Insta360_Link-video-index0  # stable path, one Link per robot
+    resolution: 1080p            # 1080p (1920x1080) | 2160p (3840x2160), MJPEG
+    framerate: 30                # the camera offers 30/25/24 fps
+    camera_info_url: ""          # empty: file://<share>/calibration/insta360_<resolution>.yaml
+    image_encoding: jpeg         # JPEG passthrough, no decode or re-encode
+    frame_id: insta360_optical_frame
+    camera_name: insta360_link   # must match camera_name inside the calibration files
+    use_gst_timestamps: false    # stamps = arrival time, same for image and camera_info
+    use_sensor_data_qos: true    # best-effort publishers
+    sync_sink: false
+
+# Stream supervisor. gscam never exits on a lost or never-opened stream,
+# so the supervisor runs it as a child and restarts it when camera_info stops.
+/insta360/insta360_stream_supervisor:
+  ros__parameters:
+    stale_timeout_s: 3.0         # camera_info gap (after the first message) that triggers a restart
+    startup_grace_s: 5.0         # time allowed after each start for the first camera_info (homing, wake)
+    restart_delay_s: 1.0         # pause between the child exiting and the next start
+    stop_timeout_s: 3.0          # SIGINT to SIGKILL escalation
+    # The camera turns its AI/gesture features on at every power-up, so before every gscam
+    # start the supervisor clears these bits of UVC XU 9 selector 27 on the stream device.
+    # Bits: 4 AI/gesture, 7 single-tap tracking, 8 tracking.
+    disable_camera_ai: true
+    clear_bits: [4, 7, 8]
+    # Focus lock: before every gscam start the supervisor switches autofocus off and sets
+    # focus_absolute (0..100), so a calibration stays valid. -1 leaves autofocus on.
+    focus_absolute: 90
+
+# Velocity teleop (insta360_teleop). Twist inputs are normalized and integrated into absolute
+# joint commands. Device-degree limits use the same joint = -device sign as insta360_ptz.
+/insta360/insta360_teleop:
+  ros__parameters:
+    pan_rate_deg_s: 60.0         # joint rate at |angular.z| = 1
+    tilt_rate_deg_s: 45.0        # joint magnitude at |linear.x| = 1; positive input looks up
+    max_input: 1.0               # clamp every Twist input to +/- this value
+    deadband: 0.05               # inputs with magnitude <= this are zero
+    publish_rate_hz: 30.0        # command rate to insta360_ptz
+    input_timeout_s: 0.25        # stop after this input gap; publish Twist input at >= 10 Hz (20 Hz recommended)
+    stop_compensation_s: 0.1     # on release, pull the target back by rate * this to limit overshoot; runtime-tunable
+    pan_limits_deg: [-145.0, 145.0]  # device degrees; joint range is [-145, 145]
+    tilt_limits_deg: [-90.0, 100.0]  # device degrees; joint range is [-100, 90]
+    zoom_rate: 0.0               # zoom units/s at |linear.z| = 1; 0 disables velocity zoom
+
+# PTZ node (insta360_ptz). Device angles: +pan right, +tilt up, 3600 units per degree.
+# Joint angles (REP-103, radians): yaw = -pan, pitch = -tilt.
+/insta360/insta360_ptz:
+  ros__parameters:
+    device: /dev/v4l/by-id/usb-Insta360_Insta360_Link-video-index0
+    home_on_start: false         # true: send home pose (and zoom if >= 0) after the first wake
+    home_pan_rad: 0.0
+    home_tilt_rad: 0.0
+    zoom: -1                     # runtime parameter, device units 100..400; -1 = untouched
+    step_units: 3600             # device step for pan and tilt
+    pan:
+      sign: -1                   # yaw = -pan
+      units_per_degree: 3600.0   # nominal scale
+      limits_deg: [-145.0, 145.0]        # device degrees
+      device_range_deg: [-145.0, 145.0]  # descriptor -522000..522000
+      speed_deg_s: 90.0          # motion-model estimate
+      start_latency_s: 0.3       # motion-model estimate
+      settle_margin_s: 0.3       # motion-model estimate
+    tilt:
+      sign: -1                   # pitch = -tilt
+      units_per_degree: 3600.0   # nominal scale
+      limits_deg: [-90.0, 100.0]         # device degrees; narrow them if the mount blocks the head
+      device_range_deg: [-90.0, 100.0]   # descriptor -324000..360000; park is about -82 deg
+      speed_deg_s: 90.0          # motion-model estimate
+      start_latency_s: 0.3       # motion-model estimate
+      settle_margin_s: 0.3       # motion-model estimate
+    zoom_limits: [100, 400]      # descriptor 100..400
+    zoom_bound_s: 1.0            # motion-model estimate
+    wake_delay_s: 2.5            # just above the camera's wake restore time
+    stream_gap_s: 1.0            # camera_info gap that counts as stream closed / reopened
+    retry_period_s: 1.0          # minimum interval between retries of a failed write
+    publish_rate_hz: 20.0        # joint_states and ptz/moving rate
+    calibrated_zoom: 100         # zoom of the calibration files; other zooms log a warning

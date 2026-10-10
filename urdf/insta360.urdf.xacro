@@ -1,0 +1,63 @@
+<?xml version="1.0"?>
+<!--
+  Insta360 Link TF subtree (spec insta360-tf-model)
+    parent -> insta360_mount_link -> insta360_pan_link (Z) -> insta360_tilt_link (Y)
+           -> insta360_optical_frame (fixed RPY -90, 0, -90 deg, so Z forward, X right, Y down)
+  Joint signs follow REP-103, yaw = -pan and pitch = -tilt (device +pan right, +tilt up).
+  Joint limits are the device limits in joint convention; the PTZ node clamps from its config.
+  The pan-to-tilt and tilt-to-optical offsets are not measured yet and are zero.
+  Keep these comments free of colon-space sequences, so the xacro output also survives being
+  passed as a YAML value on the command line (ros2 run ... -p robot_description:=...).
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="insta360_link">
+  <xacro:arg name="parent" default="base_link"/>
+  <xacro:arg name="mount_xyz" default="0 0 0"/>
+  <xacro:arg name="mount_rpy" default="0 0 0"/>
+
+  <xacro:property name="deg" value="${pi / 180.0}"/>
+  <!-- Device pan -145..+145 deg -> yaw -145..+145 deg. -->
+  <xacro:property name="pan_limit" value="${145.0 * deg}"/>
+  <!-- Device tilt -90..+100 deg (descriptor range) -> pitch -100..+90 deg. -->
+  <xacro:property name="tilt_lower" value="${-100.0 * deg}"/>
+  <xacro:property name="tilt_upper" value="${90.0 * deg}"/>
+  <!-- Estimated joint velocity -->
+  <xacro:property name="joint_velocity" value="${90.0 * deg}"/>
+
+  <link name="$(arg parent)"/>
+
+  <joint name="insta360_mount_joint" type="fixed">
+    <parent link="$(arg parent)"/>
+    <child link="insta360_mount_link"/>
+    <origin xyz="$(arg mount_xyz)" rpy="$(arg mount_rpy)"/>
+  </joint>
+
+  <link name="insta360_mount_link"/>
+
+  <joint name="insta360_pan_joint" type="revolute">
+    <parent link="insta360_mount_link"/>
+    <child link="insta360_pan_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="${-pan_limit}" upper="${pan_limit}" effort="0" velocity="${joint_velocity}"/>
+  </joint>
+
+  <link name="insta360_pan_link"/>
+
+  <joint name="insta360_tilt_joint" type="revolute">
+    <parent link="insta360_pan_link"/>
+    <child link="insta360_tilt_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="${tilt_lower}" upper="${tilt_upper}" effort="0" velocity="${joint_velocity}"/>
+  </joint>
+
+  <link name="insta360_tilt_link"/>
+
+  <joint name="insta360_optical_joint" type="fixed">
+    <parent link="insta360_tilt_link"/>
+    <child link="insta360_optical_frame"/>
+    <origin xyz="0 0 0" rpy="${-pi / 2} 0 ${-pi / 2}"/>
+  </joint>
+
+  <link name="insta360_optical_frame"/>
+</robot>
