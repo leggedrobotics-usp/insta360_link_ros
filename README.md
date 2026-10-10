@@ -78,6 +78,24 @@ ros2 topic pub --once /insta360/ptz/command sensor_msgs/msg/JointState \
 ros2 param set /insta360/insta360_ptz zoom 200
 ```
 
+## Frames and pose
+
+```
+<parent> -> insta360_mount_link -> insta360_pan_link -> insta360_tilt_link -> insta360_optical_frame
+```
+
+The optical frame is Z forward, X right, Y down; joints follow REP-103 (yaw = -pan, pitch = -tilt).
+
+- `/insta360/joint_states` is an **estimate** from the commands and a motion model; the camera does not report its pose.
+- While `/insta360/ptz/moving` is `true`, do not use the TF for images taken in that window.
+- After start-up or a stream drop the pose is unknown: a joint is not published, so its TF is missing, until it is commanded once.
+
+## Limitations
+
+- One Link per robot: the camera has no USB serial number, so the `by-id` device path is unique only with one Link attached.
+- The angle scale is nominal: do not use PTZ angles for precise geometry.
+- PTZ commands act only while the stream is open; the camera parks a few seconds after the stream closes.
+
 ## Calibration
 
 No calibration is included, so `camera_info` has no intrinsics. Put a file named
