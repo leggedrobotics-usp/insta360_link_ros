@@ -67,6 +67,31 @@ class V4l2Device:
         return _V4L2_CONTROL.unpack(buf)[1]
 
 
+class MockV4l2Device:
+    """Stand-in for V4l2Device without a camera: stores the written controls."""
+
+    path = 'mock'
+    is_open = True
+
+    def __init__(self):
+        """Start with every control at 0."""
+        self.controls = {}
+
+    def open(self):
+        """Do nothing; there is no device to open."""
+
+    def close(self):
+        """Do nothing; there is no device to close."""
+
+    def set_control(self, control_id, value):
+        """Store one control value."""
+        self.controls[control_id] = int(value)
+
+    def get_control(self, control_id):
+        """Return the stored value, 0 if never written."""
+        return self.controls.get(control_id, 0)
+
+
 def lock_focus(device, value):
     """
     Switch continuous autofocus off and set focus_absolute to value.

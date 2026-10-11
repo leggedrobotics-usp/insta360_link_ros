@@ -22,6 +22,7 @@ from insta360_link_ros.conversion import TILT_JOINT
 from insta360_link_ros.ptz_controller import MotionModel
 from insta360_link_ros.ptz_controller import PtzController
 from insta360_link_ros.ptz_controller import ZOOM
+from insta360_link_ros.v4l2 import MockV4l2Device
 from insta360_link_ros.v4l2 import V4L2_CID_PAN_ABSOLUTE
 from insta360_link_ros.v4l2 import V4L2_CID_TILT_ABSOLUTE
 from insta360_link_ros.v4l2 import V4L2_CID_ZOOM_ABSOLUTE
@@ -99,7 +100,9 @@ class Insta360PtzNode(Node):
                 self.get_logger().fatal(f'invalid start-up parameter {error}')
             super().destroy_node()
             raise StartupError(errors)
-        self._device = V4l2Device(p['device'])
+        # device 'mock' runs the full controller without a camera.
+        self._device = (MockV4l2Device() if p['device'] == 'mock'
+                        else V4l2Device(p['device']))
         self._calibrated_zoom = p['calibrated_zoom']
 
         self._joint_pub = self.create_publisher(JointState, 'joint_states', 10)

@@ -31,6 +31,8 @@ def launch_setup(context, share_dir=None, foxglove_share_dir=None):
                 'parent': LaunchConfiguration('parent'),
                 'mount_xyz': LaunchConfiguration('mount_xyz'),
                 'mount_rpy': LaunchConfiguration('mount_rpy'),
+                'mock': LaunchConfiguration('mock'),
+                'mock_bag': LaunchConfiguration('mock_bag'),
             }.items()),
         IncludeLaunchDescription(
             AnyLaunchDescriptionSource(os.path.join(
@@ -71,6 +73,10 @@ def generate_launch_description():
                               description='Mount translation in the parent frame, metres'),
         DeclareLaunchArgument('mount_rpy', default_value='0 0 0',
                               description='Mount rotation in the parent frame, radians'),
+        DeclareLaunchArgument('mock', default_value='false',
+                              description='Run without a camera: false or true'),
+        DeclareLaunchArgument('mock_bag', default_value='',
+                              description='With mock:=true, a bag whose image is shown at home'),
         DeclareLaunchArgument('foxglove', default_value='true',
                               description='Start foxglove_bridge: false or true'),
         DeclareLaunchArgument('foxglove_port', default_value='8765',

@@ -50,7 +50,23 @@ For the Teleop panel, set the topic to `/insta360/ptz/cmd_vel` and the publish r
 (below 10 Hz the camera stops between messages).
 
 Main launch arguments: `resolution` (`1080p`, `2160p`), `device`, `parent`, `mount_xyz`, `mount_rpy`,
-`joy`, `foxglove`, `foxglove_port`. All node parameters are in [`config/insta360.yaml`](config/insta360.yaml).
+`mock`, `mock_bag`, `joy`, `foxglove`, `foxglove_port`. All node parameters are in [`config/insta360.yaml`](config/insta360.yaml).
+
+## Without a camera
+
+`mock:=true` runs the same topics with no camera, for testing an application:
+
+```bash
+# Synthetic view: a grid labelled in pan/tilt degrees that moves with the PTZ commands
+ros2 launch insta360_link_ros operator.launch.py mock:=true
+
+# The same, with a recorded bag's image shown at the home pose (pan 0, tilt 0)
+ros2 launch insta360_link_ros operator.launch.py mock:=true mock_bag:=<bag directory>
+```
+
+The mock publishes the image, `camera_info`, joint states, `ptz/moving` and TF, and follows
+`/insta360/ptz/cmd_vel` and `/insta360/ptz/command` with the real motion limits and speeds.
+Zoom is not simulated. A bag can also be replayed as is: `ros2 bag play --loop <bag directory>`.
 
 ## Topics
 
