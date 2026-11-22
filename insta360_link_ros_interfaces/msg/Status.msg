@@ -1,0 +1,7 @@
+string mode
+string holder
+float64 lease_expires_at_monotonic
+bool recording
+bool stream_available
+string ended_preview_holder
+string preview_end_reason

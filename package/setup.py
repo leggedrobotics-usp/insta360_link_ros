@@ -25,6 +25,8 @@ setup(
     license='TODO',
     entry_points={
         'console_scripts': [
+            'insta360_camera = insta360_link_ros.obc_node:main',
+            'insta360_owner = insta360_link_ros.linux_support:owner_main',
             'insta360_mock_camera = insta360_link_ros.mock_camera_node:main',
             'insta360_ptz = insta360_link_ros.ptz_node:main',
             'insta360_stream_supervisor = insta360_link_ros.stream_supervisor:main',

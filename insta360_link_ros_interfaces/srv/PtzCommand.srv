@@ -1,0 +1,11 @@
+string origin
+string session_id
+string holder
+string action
+float64 lease_seconds
+string[] joint_names
+float64[] positions
+---
+bool success
+string reason
+float64 expires_at_monotonic
