@@ -55,7 +55,8 @@ class InstaCamera(CameraService, Insta360PtzNode):
             CameraInfo, "camera/camera_info", qos_profile_sensor_data)
         self.create_subscription(CompressedImage, "_native/image", self.native_frame,
                                  qos_profile_sensor_data)
-        self.create_subscription(CameraInfo, "_native/info", self.native_info, qos_profile_sensor_data)
+        self.create_subscription(CameraInfo, "_native/info", self.native_info,
+                                 qos_profile_sensor_data)
         # Keep controller callbacks in one callback group, with the existing PTZ timer.
         self.create_service(srv.PtzCommand, "ptz/execute",
                             self.callback("ptz", self.ptz, "expires_at_monotonic"))
