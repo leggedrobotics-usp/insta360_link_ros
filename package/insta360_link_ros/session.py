@@ -1,5 +1,6 @@
 """Session files, durable capture metadata and clock-aware pose snapshots."""
 
+from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
@@ -15,6 +16,7 @@ from uuid import uuid4
 
 
 SESSION_FILE_MODE = 0o640
+MAX_CLOCK_EVENTS = 256
 
 
 def write_json(path, data):
@@ -118,7 +120,8 @@ class CaptureClock:
         self.step_threshold_ns = step_threshold_ns
         self.lock = RLock()
         self.previous = None
-        self.events = []
+        self.events = deque(maxlen=MAX_CLOCK_EVENTS)
+        self.generation = 0
 
     def sample(self):
         with self.lock:
@@ -129,13 +132,20 @@ class CaptureClock:
                 step = (wall - previous.wall_ns) - (steady - previous.steady_ns)
                 changed = sync != previous.synchronized
                 if changed or abs(step) >= self.step_threshold_ns:
+                    self.generation += 1
                     self.events.append({
                         "wall_ns": wall, "steady_ns": steady, "synchronized": sync,
                         "sync_changed": changed,
                         "step_ns": step if abs(step) >= self.step_threshold_ns else None,
                     })
-            self.previous = ClockSample(wall, steady, sync, uncertainty_ns, len(self.events))
+            self.previous = ClockSample(wall, steady, sync, uncertainty_ns, self.generation)
             return self.previous
+
+    def events_between(self, start, end):
+        with self.lock:
+            first = self.generation - len(self.events)
+            events = list(self.events)[max(0, start - first):max(0, end - first)]
+            return events, max(0, min(first, end) - start)
 
 
 class PoseBuffer:
@@ -178,6 +188,7 @@ class CaptureMetadata:
         pose, reason = poses.at(start)
         self.clock_start_generation = self.clock_generation = start.generation
         self.earlier_discontinuities = []
+        self.earlier_events_omitted = 0
         self.data = {
             "session_id": request.session or None, "origin": request.origin,
             "camera": camera, "profile": profile, "mounting_transform": mount,
@@ -202,24 +213,30 @@ class CaptureMetadata:
             "synchronized": sample.synchronized, "sync_changed": None,
             "step_ns": None, "reason": "camera service restarted",
         }]
+        metadata.earlier_events_omitted = (
+            data.get("clock_discontinuities_omitted", 0)
+            + max(0, len(metadata.earlier_discontinuities) - MAX_CLOCK_EVENTS)
+        )
+        metadata.earlier_discontinuities = metadata.earlier_discontinuities[-MAX_CLOCK_EVENTS:]
         metadata.checkpoint(sample)
         return metadata
 
     def write(self):
         write_json(self.path, self.data)
 
-    def finish(self, error=None, **fields):
-        end = self.clock.sample()
+    def finish(self, error=None, *, end_sample=None, **fields):
+        end = end_sample if end_sample is not None else self.clock.sample()
         self.checkpoint(end, end_stamp_ns=end.wall_ns, end_clock=asdict(end),
                         complete=error is None, error=error, **fields)
 
     def checkpoint(self, sample, **fields):
-        discontinuities = [
-            *self.earlier_discontinuities,
-            *self.clock.events[self.clock_start_generation:sample.generation],
-        ]
-        self.data.update(clock_discontinuities=discontinuities, **fields)
-        if discontinuities:
+        events, omitted = self.clock.events_between(self.clock_start_generation, sample.generation)
+        discontinuities = [*self.earlier_discontinuities, *events]
+        overflow = max(0, len(discontinuities) - MAX_CLOCK_EVENTS)
+        dropped = self.earlier_events_omitted + omitted + overflow
+        self.data.update(clock_discontinuities=discontinuities[-MAX_CLOCK_EVENTS:],
+                         clock_discontinuities_omitted=dropped, **fields)
+        if discontinuities or dropped:
             self.data["pose_links_across_discontinuities_valid"] = False
         self.write()
         self.clock_generation = sample.generation

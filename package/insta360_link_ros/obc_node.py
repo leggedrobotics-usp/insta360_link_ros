@@ -6,6 +6,7 @@ import time
 
 from builtin_interfaces.msg import Time
 from insta360_link_ros_interfaces import msg, srv
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, CompressedImage
@@ -17,7 +18,6 @@ from .ptz_node import Insta360PtzNode, parse_command
 
 
 FRAME_TIMEOUT_SECONDS = 1
-RECORD_STOP_RETRY_SECONDS = 3
 
 
 class FramePairs:
@@ -47,7 +47,6 @@ class InstaCamera(CameraService, Insta360PtzNode):
             raise Refused("home_on_start must be false for the managed camera service")
         self.latest_frame = None
         self.latest_at = time.monotonic()
-        self.retry_camera_stop_at = 0.0
         self.pairs = FramePairs()
         self.init_service("insta360", "insta360_base", (msg, srv), mounts=mounts,
                           recorder=recorder, clock_source=clock_source)
@@ -58,10 +57,11 @@ class InstaCamera(CameraService, Insta360PtzNode):
             CompressedImage, "camera/image_raw/compressed", qos_profile_sensor_data)
         self.info_pub = self.create_publisher(
             CameraInfo, "camera/camera_info", qos_profile_sensor_data)
+        self.native_group = MutuallyExclusiveCallbackGroup()
         self.create_subscription(CompressedImage, "_native/image", self.native_frame,
-                                 qos_profile_sensor_data)
+                                 qos_profile_sensor_data, callback_group=self.native_group)
         self.create_subscription(CameraInfo, "_native/info", self.native_info,
-                                 qos_profile_sensor_data)
+                                 qos_profile_sensor_data, callback_group=self.native_group)
         # Keep controller callbacks in one callback group, with the existing PTZ timer.
         self.create_service(srv.PtzCommand, "ptz/execute",
                             self.callback("ptz", self.ptz, "expires_at_monotonic"))
@@ -108,13 +108,16 @@ class InstaCamera(CameraService, Insta360PtzNode):
             file = self.files.file(request.session, "jpg")
             metadata = self.begin(request, file.with_suffix(".jpg.json"), profile)
             stamp = jpeg.header.stamp
-            metadata.data["frame_stamp_ns"] = stamp.sec * 1_000_000_000 + stamp.nanosec
+            with self.data_lock:
+                metadata.data["frame_stamp_ns"] = stamp.sec * 1_000_000_000 + stamp.nanosec
             try:
                 safe_file(file, lambda temp: temp.write_bytes(jpeg.data))
             except Exception as exc:
-                metadata.finish(str(exc))
+                with self.data_lock:
+                    metadata.finish(str(exc))
                 raise
-            metadata.finish(file=file.name)
+            with self.data_lock:
+                metadata.finish(file=file.name)
         return file.name
 
     def record_start(self, request, message):
@@ -124,44 +127,22 @@ class InstaCamera(CameraService, Insta360PtzNode):
             raise Refused("mission recording requires a holder")
         self.arb.require(request, {"recording"})
         self.current_image()
-        self.retry_camera_stop_at = 0.0
         if message.profile and message.profile != self.profile:
             raise Refused(f"stream is configured for {self.profile}")
-        try:
-            self.start_live_bag(request, self.profile)
-        finally:
-            if self.bag is not None:
-                self.arb.grant(request, "recording")
-        return str(self.recording.path.parent)
+        return self.start_live_bag(request, self.profile)
 
     def record_stop(self, request, _message):
-        if request.origin != "operator" or "recording" not in self.arb.holds:
-            self.arb.owned(request, "recording")
-        directory = str(self.recording.path.parent)
-        error = self.stop_live_bag(f"live recording stopped by {request.origin}")
-        if error:
-            raise Refused(error)
-        return directory
+        return self.request_live_stop(request)
 
-    def check_live_stream(self):
-        if self.bag is None or self.bag.stop_result is not None:
-            return
-        now = time.monotonic()
+    def live_bag_recovered(self, _bag):
         with self.data_lock:
-            metadata = self.bag.metadata
-            if now < self.retry_camera_stop_at:
-                return
-            failure = metadata.data.get("recording_failure")
-            if not failure and now - self.latest_at <= FRAME_TIMEOUT_SECONDS:
-                return
-            self.retry_camera_stop_at = now + RECORD_STOP_RETRY_SECONDS
-            if not failure:
-                metadata.data["recording_failure"] = "Insta360 stream lost during recording"
-                try:
-                    metadata.write()
-                except OSError as exc:
-                    self.get_logger().error(f"cannot checkpoint camera loss: {exc}")
-        self.stop_live_bag()
+            self.latest_at = time.monotonic()
+
+    def check_live_stream(self, _bag):
+        with self.data_lock:
+            if time.monotonic() - self.latest_at > FRAME_TIMEOUT_SECONDS:
+                return "Insta360 stream lost during recording"
+        return None
 
     def decoded(self, _request, _message):
         import cv2
@@ -230,12 +211,7 @@ class InstaCamera(CameraService, Insta360PtzNode):
         return 0.0
 
     def close_camera(self):
-        if self.bag is not None:
-            try:
-                self.stop_live_bag()
-            finally:
-                if self.bag is not None:
-                    self.bag.activity.close()
+        self.close_live_bag()
 
 
 def main(args=None):
