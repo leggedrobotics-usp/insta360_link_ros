@@ -1,7 +1,7 @@
 """ROS adapters for the shared camera policy and session lifecycle."""
 
 from array import array
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import json
 import math
 import os
@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 
 from geometry_msgs.msg import PoseStamped, TransformStamped
+from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
@@ -18,10 +19,12 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import Float64
 from tf2_ros import StaticTransformBroadcaster
 
-from .linux_support import FileLock, RecorderClient, kernel_clock
+from .linux_support import (
+    FileLock, RecorderClient, RecorderInactive, RecorderRejected, kernel_clock,
+)
 from .policy import Arbitration, PREVIEW_SECONDS, Refused, Request
 from .session import (
-    CaptureClock, CaptureMetadata, PoseBuffer, Sessions, append_json,
+    SESSION_FILE_MODE, CaptureClock, CaptureMetadata, PoseBuffer, Sessions, append_json,
     mounting_transform, write_json,
 )
 
@@ -48,15 +51,27 @@ def image_message(bgr, header):
 
 def safe_file(path, writer):
     temp = path.with_suffix(path.suffix + ".part")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, SESSION_FILE_MODE)
+    os.close(fd)
     try:
         writer(temp)
         if not temp.stat().st_size:
             raise Refused("camera delivered an empty file")
         with temp.open("rb") as stream:
+            os.fchmod(stream.fileno(), SESSION_FILE_MODE)
             os.fsync(stream.fileno())
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+@dataclass
+class LiveBag:
+    path: Path
+    metadata: CaptureMetadata
+    activity: FileLock
+    recorder_identity: tuple
+    stop_result: dict | None = None
 
 
 class CameraService:
@@ -71,13 +86,18 @@ class CameraService:
         self.root = Path(os.environ.get("CAMERA_SESSION_ROOT", "/sessions")).resolve()
         self.files = Sessions(self.root, camera)
         self.arb = Arbitration(self.files.log)
-        self.poses = PoseBuffer()
+        offset = self.declare_parameter(
+            "pose_clock_offset_uncertainty_ns", 0,
+            descriptor=ParameterDescriptor(read_only=True)).value
+        self.poses = PoseBuffer(offset)
         self.capture_clock = CaptureClock(clock_source)
         self.mounts = mounts if mounts is not None else read_mounts()
         self.mount = self.mounts[child]
         self.recorder = recorder if recorder is not None else RecorderClient(
             self.root, os.environ.get("CAMERA_RECORDER_SOCKET", "/run/cameras/record.sock"))
-        self.recording = None
+        self.bag = None
+        self.pose_log_dirty = False
+        self.pending_bag = self.root / f".{camera}-recording.json"
         self.preview_end = ("", "")
         self.last_stamp = 0
         self.status_type = msg.Status
@@ -102,6 +122,10 @@ class CameraService:
                                 callback_group=self.commands)
         synchronized = self.capture_clock.sample().synchronized
         self.get_logger().info(f"system clock synchronized={synchronized}")
+
+    @property
+    def recording(self):
+        return self.bag.metadata if self.bag is not None else None
 
     def publish_mount(self):
         transform = TransformStamped()
@@ -135,12 +159,28 @@ class CameraService:
         if not all(math.isfinite(x) for values in pose.values() for x in values):
             return
         stamp = message.header.stamp
-        sample = self.capture_clock.sample()
         with self.data_lock:
+            sample = self.capture_clock.sample()
             self.poses.received(pose, message.header.frame_id,
                                 stamp.sec * 1_000_000_000 + stamp.nanosec, sample)
             if self.recording:
-                self.log_pose(self.recording, sample, "received")
+                self.log_recording_pose(self.recording, sample, "received")
+
+    def log_recording_pose(self, metadata, sample, kind):
+        if metadata.data.get("pose_log_error") is not None:
+            return
+        try:
+            self.log_pose(metadata, sample, kind)
+        except OSError as exc:
+            metadata.data["pose_log_error"] = str(exc)
+            self.pose_log_dirty = True
+            self.get_logger().error(f"pose log write failed: {exc}")
+            try:
+                metadata.write()
+            except OSError as write_error:
+                self.get_logger().error(f"cannot checkpoint pose log failure: {write_error}")
+            else:
+                self.pose_log_dirty = False
 
     def log_pose(self, metadata, sample, kind):
         pose, reason = self.poses.at(sample)
@@ -159,69 +199,119 @@ class CameraService:
         return CaptureMetadata(path, request, self.camera, profile, self.mount,
                                self.capture_clock, self.poses, transfer)
 
-    def begin_recording(self, request, profile, transfer=None):
+    def begin_recording(self, request, profile):
         path = self.files.file(request.session, "json")
-        with self.data_lock:
-            if self.recording is not None:
-                raise Refused("recording metadata already active")
-            metadata = self.begin(request, path, profile, transfer)
-            pose_log = path.with_suffix(".pose.jsonl").name
-            metadata.data.update(pose_log=pose_log)
-            self.log_pose(metadata, self.capture_clock.sample(), "start")
-            metadata.write()
-            self.recording = metadata
-            return metadata
-
-    def finish_recording(self, error=None, **fields):
-        with self.data_lock:
-            metadata, self.recording = self.recording, None
-            if metadata is not None:
-                metadata.finish(error, **fields)
+        metadata = self.begin(request, path, profile)
+        metadata.data["pose_log"] = path.with_suffix(".pose.jsonl").name
+        self.log_recording_pose(metadata, self.capture_clock.sample(), "start")
+        metadata.write()
+        self.pose_log_dirty = False
+        return metadata
 
     def activity(self):
         return FileLock(self.root / ".activity.lock", shared=True)
 
     def start_live_bag(self, request, profile):
+        identity = self.recorder.identity()
+        if identity is None:
+            raise Refused("MCAP recorder unavailable")
         activity = self.activity()
-        bag = None
         try:
-            metadata = self.begin_recording(request, profile)
-            bag = metadata.path.with_suffix("")
-            result = self.recorder.command("start", self.camera, bag)
-            mcap_path = self.root / result["file"]
+            with self.data_lock:
+                metadata = self.begin_recording(request, profile)
+                path = metadata.path.with_suffix("")
+                live_bag = LiveBag(path, metadata, activity, identity)
+                write_json(self.pending_bag, {
+                    "metadata": str(metadata.path.relative_to(self.root)),
+                    "holder": request.holder, "recorder_identity": identity,
+                })
+                self.bag = live_bag
+        except Exception:
+            activity.close()
+            raise
+        try:
+            result = self.recorder.command("start", self.camera, path)
+        except RecorderRejected as exc:
+            live_bag.stop_result = {"error": str(exc)}
+            self.finish_live_bag()
+            raise
+        mcap_path = self.root / result["file"]
+        with self.data_lock:
             metadata.data["file"] = str(mcap_path.relative_to(metadata.path.parent))
             metadata.write()
-            write_json(mcap_path.with_suffix(".mcap.json"), metadata.data)
-        except Exception as exc:
-            if bag is not None:
-                try:
-                    self.recorder.command("stop", self.camera, bag)
-                except Exception as stop_error:
-                    self.get_logger().error(str(stop_error))
-            if self.recording is not None:
-                self.finish_recording(str(exc))
-            activity.close()
-            raise
-        return bag, metadata, activity
+            self.write_bag_sidecar(metadata.path, metadata.data)
 
-    def stop_live_bag(self, live_bag):
-        bag, metadata, activity = live_bag
+    def recover_live_bag(self):
         try:
-            result = self.recorder.command("stop", self.camera, bag)
-            self.finish_recording(result["error"], recording_stats=result)
-            self.files.log(Request("recording_rate", metadata.data["origin"],
-                                   metadata.data["session_id"] or ""),
-                           "measurement", json.dumps(result))
-            if result["error"]:
-                raise Refused(result["error"])
-        except Exception as exc:
-            self.finish_recording(str(exc))
-            raise
-        finally:
+            pending = json.loads(self.pending_bag.read_text())
+        except FileNotFoundError:
+            return
+        path = self.root / pending["metadata"]
+        if (not path.is_relative_to(self.root) or path.resolve() != path
+                or not path.name.startswith(f"{self.camera}_") or path.suffix != ".json"):
+            raise Refused("invalid pending recording metadata path")
+        data = json.loads(path.read_text())
+        if data["end_stamp_ns"] is not None:
+            self.write_bag_sidecar(path, data)
+            self.pending_bag.unlink()
+            return
+        request = Request("record/start", data["origin"], data["session_id"] or "",
+                          pending["holder"])
+        activity = self.activity()
+        try:
+            metadata = CaptureMetadata.resume(path, data, self.capture_clock, self.poses)
+        except Exception:
             activity.close()
+            raise
+        self.bag = LiveBag(path.with_suffix(""), metadata, activity,
+                           tuple(pending["recorder_identity"]))
+        self.arb.grant(request, "recording")
+        self.get_logger().warning(f"recovered pending recording {self.bag.path}")
+        self.check_live_recorder()
+
+    def check_live_recorder(self):
+        bag = self.bag
+        if bag is None or bag.stop_result is not None:
+            return
+        if self.recorder.identity() != bag.recorder_identity:
+            bag.stop_result = {"error": "MCAP recorder exited before recording was finalized"}
+            self.finish_live_bag()
+
+    def stop_live_bag(self, reason="live recording stopped"):
+        live_bag = self.bag
+        if live_bag.stop_result is None:
+            try:
+                live_bag.stop_result = self.recorder.command("stop", self.camera, live_bag.path)
+            except RecorderInactive:
+                live_bag.stop_result = {"error": "MCAP recorder confirms the bag is inactive"}
+        return self.finish_live_bag(reason)
+
+    def finish_live_bag(self, reason="live recording stopped"):
+        live_bag = self.bag
+        metadata = live_bag.metadata
+        result = live_bag.stop_result
+        with self.data_lock:
+            error = metadata.data.get("recording_failure") or result["error"]
             file = metadata.data["file"]
-            if file:
-                write_json((metadata.path.parent / file).with_suffix(".mcap.json"), metadata.data)
+            if not file:
+                expected = live_bag.path / f"{live_bag.path.name}_0.mcap"
+                if expected.is_file():
+                    file = str(expected.relative_to(metadata.path.parent))
+            metadata.finish(error, file=file, recording_stats=result)
+            self.write_bag_sidecar(metadata.path, metadata.data)
+            self.pending_bag.unlink(missing_ok=True)
+            self.bag = None
+            live_bag.activity.close()
+        if "recording" in self.arb.holds:
+            self.arb.end("recording", "failure" if error else "stop", error or reason)
+        self.files.log(Request("recording_rate", metadata.data["origin"],
+                               metadata.data["session_id"] or ""),
+                       "measurement", json.dumps(result))
+        return error
+
+    def write_bag_sidecar(self, path, data):
+        if data["file"]:
+            write_json((path.parent / data["file"]).with_suffix(".mcap.json"), data)
 
     def preview(self, request, message):
         if not request.holder:
@@ -254,15 +344,16 @@ class CameraService:
                 metadata = self.recording
                 if metadata:
                     if metadata.data["profile"] == "5.7K30":
-                        self.log_pose(metadata, sample, "sample")
-                    jumps = metadata.data["clock_discontinuities"]
-                    known = metadata.data["clock"]["generation"] + len(jumps)
-                    if sample.generation > known:
+                        self.log_recording_pose(metadata, sample, "sample")
+                    if self.pose_log_dirty or sample.generation > metadata.clock_generation:
                         metadata.checkpoint(sample)
+                        self.pose_log_dirty = False
             if not self.arb.lock.acquire(blocking=False):
                 return
             try:
                 self.arb.expire()
+                self.check_live_recorder()
+                self.check_live_stream()
                 preview = self.arb.holds.get("preview")
                 holder, expiry = ("", 0.0) if preview is None else (
                     preview.request.holder, preview.expiry)
@@ -274,7 +365,7 @@ class CameraService:
                 state = self.device_status()
                 self.status_pub.publish(self.status_type(
                     holder=holder, lease_expires_at_monotonic=expiry,
-                    recording=metadata is not None, ended_preview_holder=ended,
+                    recording=self.recording is not None, ended_preview_holder=ended,
                     preview_end_reason=reason, **state))
             finally:
                 self.arb.lock.release()

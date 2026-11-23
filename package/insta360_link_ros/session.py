@@ -7,10 +7,14 @@ import math
 import os
 from pathlib import Path
 import re
+from stat import S_IMODE
 import tempfile
 from threading import RLock
 import time
 from uuid import uuid4
+
+
+SESSION_FILE_MODE = 0o640
 
 
 def write_json(path, data):
@@ -18,7 +22,7 @@ def write_json(path, data):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
         temp = Path(stream.name)
         try:
-            os.fchmod(stream.fileno(), 0o640)
+            os.fchmod(stream.fileno(), SESSION_FILE_MODE)
             json.dump(data, stream, allow_nan=False, sort_keys=True)
             stream.write("\n")
             stream.flush()
@@ -40,8 +44,10 @@ def write_json(path, data):
 def append_json(path, data):
     # One O_APPEND write, so independent camera processes can share a log.
     line = (json.dumps(data, allow_nan=False, separators=(",", ":")) + "\n").encode()
-    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, SESSION_FILE_MODE)
     try:
+        if S_IMODE(os.fstat(fd).st_mode) != SESSION_FILE_MODE:
+            os.fchmod(fd, SESSION_FILE_MODE)
         if os.write(fd, line) != len(line):
             raise OSError("incomplete JSON log write")
     finally:
@@ -56,7 +62,8 @@ class Sessions:
 
     def directory(self, session):
         if session:
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", session):
+            if (session == "unassigned"
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", session)):
                 raise ValueError("invalid session ID")
             directory = self.root / session
         else:
@@ -132,7 +139,10 @@ class CaptureClock:
 
 
 class PoseBuffer:
-    def __init__(self):
+    def __init__(self, offset_uncertainty_ns=0):
+        if type(offset_uncertainty_ns) is not int or offset_uncertainty_ns < 0:
+            raise ValueError("pose clock offset uncertainty must be a nonnegative integer")
+        self.offset_uncertainty_ns = offset_uncertainty_ns
         self.latest = None
 
     def received(self, pose, frame_id, stamp_ns, arrival):
@@ -150,7 +160,7 @@ class PoseBuffer:
         if not 0 <= sample.steady_ns - arrival.steady_ns <= 2_000_000_000:
             return None, "stale pose arrival"
         age = sample.wall_ns - stamp_ns
-        uncertainty = sample.uncertainty_ns or 0
+        uncertainty = self.offset_uncertainty_ns
         if stamp_ns <= 0 or age > 2_000_000_000 + uncertainty:
             return None, "stale or missing pose source stamp"
         if age < -uncertainty:
@@ -166,6 +176,8 @@ class CaptureMetadata:
         self.poses = poses
         start = clock.sample()
         pose, reason = poses.at(start)
+        self.clock_start_generation = self.clock_generation = start.generation
+        self.earlier_discontinuities = []
         self.data = {
             "session_id": request.session or None, "origin": request.origin,
             "camera": camera, "profile": profile, "mounting_transform": mount,
@@ -178,6 +190,21 @@ class CaptureMetadata:
         }
         self.write()
 
+    @classmethod
+    def resume(cls, path, data, clock, poses):
+        metadata = cls.__new__(cls)
+        metadata.path, metadata.clock, metadata.poses = path, clock, poses
+        metadata.data = data
+        sample = clock.sample()
+        metadata.clock_start_generation = metadata.clock_generation = sample.generation
+        metadata.earlier_discontinuities = [*data["clock_discontinuities"], {
+            "wall_ns": sample.wall_ns, "steady_ns": sample.steady_ns,
+            "synchronized": sample.synchronized, "sync_changed": None,
+            "step_ns": None, "reason": "camera service restarted",
+        }]
+        metadata.checkpoint(sample)
+        return metadata
+
     def write(self):
         write_json(self.path, self.data)
 
@@ -187,12 +214,15 @@ class CaptureMetadata:
                         complete=error is None, error=error, **fields)
 
     def checkpoint(self, sample, **fields):
-        generation = self.data["clock"]["generation"]
-        discontinuities = self.clock.events[generation:sample.generation]
+        discontinuities = [
+            *self.earlier_discontinuities,
+            *self.clock.events[self.clock_start_generation:sample.generation],
+        ]
         self.data.update(clock_discontinuities=discontinuities, **fields)
         if discontinuities:
             self.data["pose_links_across_discontinuities_valid"] = False
         self.write()
+        self.clock_generation = sample.generation
 
 
 def mounting_transform(parent, child, xyz, xyzw):
