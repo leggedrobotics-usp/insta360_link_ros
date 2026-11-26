@@ -118,6 +118,7 @@ class InstaCamera(CameraService, Insta360PtzNode):
                 raise
             with self.data_lock:
                 metadata.finish(file=file.name)
+        self.publish_still_preview(file)
         return file.name
 
     def record_start(self, request, message):
