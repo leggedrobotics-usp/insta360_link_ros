@@ -12,9 +12,11 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, CompressedImage
 
 from .camera_service import CameraService, image_message, safe_file, spin_camera
+from .conversion import PAN_JOINT, TILT_JOINT
 from .linux_support import kernel_clock
 from .policy import Refused, Request
-from .ptz_node import Insta360PtzNode, parse_command
+from .ptz_node import CONTROL_IDS, Insta360PtzNode, parse_command
+from .v4l2 import V4l2Device
 
 
 FRAME_TIMEOUT_SECONDS = 1
@@ -47,6 +49,8 @@ class InstaCamera(CameraService, Insta360PtzNode):
             raise Refused("home_on_start must be false for the managed camera service")
         self.latest_frame = None
         self.latest_at = time.monotonic()
+        # Written by the PTZ timer, read by capture(): one reference swap, no shared controller.
+        self.ptz_snapshot = None
         self.pairs = FramePairs()
         self.init_service("insta360", "insta360_base", (msg, srv), mounts=mounts,
                           recorder=recorder, clock_source=clock_source)
@@ -99,6 +103,49 @@ class InstaCamera(CameraService, Insta360PtzNode):
         return {"mode": "live" if available else "unavailable",
                 "stream_available": available}
 
+    def _on_timer(self):
+        super()._on_timer()
+        known = self._ctrl.pose_known()
+        positions = self._ctrl.joint_positions()
+        self.ptz_snapshot = (time.monotonic(), {
+            "pan_rad": positions[PAN_JOINT] if known[PAN_JOINT] else None,
+            "tilt_rad": positions[TILT_JOINT] if known[TILT_JOINT] else None,
+            "pan_target_rad": self._ctrl.target(PAN_JOINT),
+            "tilt_target_rad": self._ctrl.target(TILT_JOINT),
+            "moving": self._ctrl.moving(),
+        })
+
+    def ptz_state(self):
+        """Return the controller's last estimate and the camera's own pan and tilt reading.
+
+        The estimate is the PTZ timer's latest snapshot (`age_s` old, None before the first
+        tick; a joint is None while its pose is unknown). The readback is the camera's
+        `pan_absolute` and `tilt_absolute` in device units (1/3600 deg, sign opposite to the
+        joint), read on a file descriptor of its own so the PTZ timer's is never shared.
+        """
+        snapshot = self.ptz_snapshot
+        if snapshot is None:
+            estimate = {"pan_rad": None, "tilt_rad": None, "pan_target_rad": None,
+                        "tilt_target_rad": None, "moving": None, "age_s": None}
+        else:
+            taken, values = snapshot
+            estimate = {**values, "age_s": round(time.monotonic() - taken, 3)}
+        readback = {"pan_units": None, "tilt_units": None, "pan_rad": None, "tilt_rad": None,
+                    "error": None}
+        device = self._device if self._device.path == "mock" else V4l2Device(self._device.path)
+        try:
+            for joint, key in ((PAN_JOINT, "pan"), (TILT_JOINT, "tilt")):
+                units = device.get_control(CONTROL_IDS[joint][1])
+                readback[f"{key}_units"] = units
+                readback[f"{key}_rad"] = self._ctrl._axes[joint].conversion.to_joint(units)
+        except OSError as exc:
+            readback.update(pan_units=None, tilt_units=None, pan_rad=None, tilt_rad=None,
+                            error=str(exc))
+        finally:
+            if device is not self._device:
+                device.close()
+        return {"estimate": estimate, "readback": readback}
+
     def capture(self, request, message):
         jpeg = self.current_image()
         profile = message.profile or self.profile
@@ -108,8 +155,10 @@ class InstaCamera(CameraService, Insta360PtzNode):
             file = self.files.file(request.session, "jpg")
             metadata = self.begin(request, file.with_suffix(".jpg.json"), profile)
             stamp = jpeg.header.stamp
+            ptz = self.ptz_state()
             with self.data_lock:
                 metadata.data["frame_stamp_ns"] = stamp.sec * 1_000_000_000 + stamp.nanosec
+                metadata.data["ptz"] = ptz
             try:
                 safe_file(file, lambda temp: temp.write_bytes(jpeg.data))
             except Exception as exc:
