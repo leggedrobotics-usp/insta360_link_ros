@@ -29,3 +29,70 @@ An unconfirmed stop is retried by the service. A completed stop reports the sess
 The integer launch argument and node parameter `pose_clock_offset_uncertainty_ns` configure the allowance on the pose source stamp. Use the default `0` on a shared host. The kernel clock's maximum error remains in the metadata's clock state. Session logs, stills and JSON use mode `0640` and inherit the session directory's group. The container checks Jetson libraries and plugins by default. Fixtures can set `JETSON_CHECK=0` with `CAMERA_TEST_MODE=1`.
 
 Use `/insta360/ptz/execute` for a PTZ command with origin and holder, or to acquire and release an operator hold. Joint names, radians, signs, limits and wake handling follow the [standalone package reference](package/README.md). The extra `zoom` target accepts an integer in device units. The camera's legacy `/insta360/ptz/command` is a trusted operator adapter without a holder. It is local DDS only. Keep it out of rosbridge exports. An active operator hold excludes it. Ending a PTZ hold leaves the gimbal in its current pose.
+
+## Fake camera for simulation
+
+`fake/insta360_link_fake` serves `/insta360/capture_views` (`insta360_link_ros_interfaces/srv/CaptureViews`) with no camera, so a routine executor can be tested in simulation and later run unchanged against the real service. It depends only on `insta360_link_ros_interfaces`, `rclpy`, `sensor_msgs`, NumPy and OpenCV. A matching fake for `/theta/capture` lives in the `theta_x_ros` repository; run either one alone or both together.
+
+### Build and run
+
+Put this repository in a ROS 2 Humble workspace's `src/`, then:
+
+```sh
+sudo apt install python3-opencv python3-numpy
+colcon build --packages-select insta360_link_ros_interfaces insta360_link_fake
+source install/setup.bash
+ros2 run insta360_link_fake fake_capture_views
+```
+
+### The call
+
+Each view has a `label` (`left`, `front` or `right`), a `cradle_id`, a `pan_rad` (NaN selects the label's preset: left 90°, front 0°, right -90°), a `tilt_rad` (positive looks down) and a `tilt_source` (`corridor`, `stop_override` or `lidar`). The request also takes `origin` (`mission` or `operator`), a non-empty `session_id`, a `stop_id` and `nearest_first`. `settle_tolerance_rad` and `timeout_s` are accepted and ignored by the fake.
+
+```sh
+ros2 service call /insta360/capture_views insta360_link_ros_interfaces/srv/CaptureViews \
+  "{origin: mission, session_id: test_routine, stop_id: goal_1, nearest_first: true,
+    views: [{label: left, cradle_id: H0405071, pan_rad: .nan, tilt_rad: 0.2, tilt_source: corridor},
+            {label: right, cradle_id: H0405081, pan_rad: .nan, tilt_rad: 0.2, tilt_source: corridor}]}"
+```
+
+The reply has one result per view in the order taken, with the saved `file` (the file name inside the session folder, as the real service gives it), the commanded angles, a reading equal to the command, `settled` true and `settle_s` equal to the view delay.
+
+### Images, files and delays
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `left_image_topic`, `right_image_topic` | `/left_camera/image`, `/right_camera/image` | `sensor_msgs/Image` saved for that side |
+| `front_image_topic` | empty | image for `front`; empty means a placeholder |
+| `frame_wait_s` | 1.0 | a frame older than this counts as missing |
+| `view_delay_s` | 3.0 | time per view, close to the real camera |
+| `output_dir` | `~/fake_camera_captures` | stills go to `<output_dir>/<session_id>/` |
+| `max_views` | 6 | views allowed per call |
+
+Without a recent frame the fake saves a grey placeholder with the label, cradle, stop, session and time drawn on it, without adding to the delay when the delay is longer than `frame_wait_s`. Each JPEG has a JSON beside it, named `<file>.json`, with the request, the commanded angles and `"fake": true`. A two-view call takes about 6 s with the defaults.
+
+Requests are checked first and refused at once with a `reason`: an origin other than `mission` or `operator`, an empty or invalid session ID (as on the camera: up to 128 letters, digits, `_`, `.` or `-`, starting with a letter or digit, and not `unassigned`), an unknown label or tilt source, a non-finite tilt, or a view count out of range. A second call while a sequence runs is refused as `busy`.
+
+### Faults
+
+- `fail_labels:=[left]` does not save the named views: their result has `saved` false and an `error`, the call's `success` is false, and the other views are saved.
+- `fail_call:=true` saves the views but returns `success` false.
+- `extra_delay_s:=20.0` adds a delay before the first view, longer than a 15 s client timeout.
+
+```sh
+ros2 run insta360_link_fake fake_capture_views --ros-args -p view_delay_s:=1.0 -p fail_labels:="[left]"
+```
+
+### Testing a routine stop
+
+With the routine executor, the simulation and this fake running, send a routine with one stop that has a cradle on each side:
+
+```sh
+ros2 action send_goal --feedback /execute_routine am_navigation/action/ExecuteRoutine \
+  "{routine_name: fake_camera_test,
+    goal_points: [{goal_id: goal_1, x: 1.0, y: 0.0, yaw: 0.0,
+                   cradles: [{patio: H04, ala: 5, coluna: 7, side: left},
+                             {patio: H04, ala: 5, coluna: 8, side: right}]}]}"
+```
+
+The stop should make one `capture_views` call with a `left` and a `right` view, and both stills appear under `~/fake_camera_captures/fake_camera_test/`. Change the goal to match your map.

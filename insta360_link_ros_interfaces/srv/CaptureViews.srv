@@ -1,0 +1,13 @@
+# Move the head to each view, wait until the camera's reading settles, save a still.
+string origin                 # operator or mission
+string session_id
+string stop_id
+CaptureView[] views
+bool nearest_first            # take the view nearest the current pan first
+float64 settle_tolerance_rad  # 0 = configured default
+float64 timeout_s             # 0 = configured default
+---
+bool success
+string reason
+CaptureViewResult[] results
+float64 duration_s

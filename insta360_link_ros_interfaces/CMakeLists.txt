@@ -13,6 +13,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/DecodedFrames.srv"
   "msg/Status.msg"
   "srv/PtzCommand.srv"
+  "msg/CaptureView.msg"
+  "msg/CaptureViewResult.msg"
+  "srv/CaptureViews.srv"
   DEPENDENCIES sensor_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)
